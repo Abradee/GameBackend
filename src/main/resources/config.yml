@@ -1,0 +1,8 @@
+# configs for server
+# more will be added over time
+
+server:
+  max-connections: 8
+  map-selection-id: 3
+  tcp-port: 27015
+  udp-port: 27016
