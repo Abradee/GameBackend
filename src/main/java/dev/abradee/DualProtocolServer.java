@@ -44,11 +44,13 @@ public class DualProtocolServer {
     }
 
     public void start() throws InterruptedException {
+        System.out.println("Initiating server...");
         EventLoopGroup group = new NioEventLoopGroup();
         TcpConnectionLimitHandler tcpLimitHandler = new TcpConnectionLimitHandler(config.getMaxConnections());
         UdpSessionLimitHandler udpLimitHandler = new UdpSessionLimitHandler(config.getMaxConnections(), 30_000);
 
         try {
+            System.out.println("Launching TCP Server...");
             ServerBootstrap tcpBootstrap = new ServerBootstrap();
             tcpBootstrap.group(group)
                     .channel(NioServerSocketChannel.class)
@@ -66,8 +68,9 @@ public class DualProtocolServer {
                     });
 
             ChannelFuture tcpFuture = tcpBootstrap.bind(config.getTcpPort()).sync();
-            System.out.println("TCP Server running on port " + config.getTcpPort());
+            System.out.println("[TCP] Server running on port " + config.getTcpPort());
 
+            System.out.println("Launching UDP Server...");
             Bootstrap udpBootstrap = new Bootstrap();
             udpBootstrap.group(group)
                     .channel(NioDatagramChannel.class)
@@ -82,7 +85,7 @@ public class DualProtocolServer {
                     });
 
             ChannelFuture udpFuture = udpBootstrap.bind(config.getUdpPort()).sync();
-            System.out.println("UDP Server running on port " + config.getUdpPort());
+            System.out.println("[UDP] Server running on port " + config.getUdpPort());
 
             tcpFuture.channel().closeFuture().sync();
             udpFuture.channel().closeFuture().sync();
@@ -109,6 +112,15 @@ public class DualProtocolServer {
                 tcpPlayerMap.remove(playerId);
                 udpPlayerMap.remove(playerId);
                 System.out.println("[TCP] Disconnected: Player " + playerId);
+
+                ByteBuf disconnectPacket = ctx.alloc().buffer(5);
+                disconnectPacket.writeByte(3); // this is opcode 3
+                disconnectPacket.writeIntLE(playerId.intValue());
+
+                for (Channel channel : tcpChannels) {
+                    channel.writeAndFlush(disconnectPacket.retainedDuplicate());
+                }
+                disconnectPacket.release();
             } else {
                 System.out.println("[TCP] Disconnected: " + ctx.channel().remoteAddress());
             }
