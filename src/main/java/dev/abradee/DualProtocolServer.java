@@ -9,8 +9,8 @@ AI Notes:
 
 package dev.abradee;
 
-import dev.abradee.Handlers.TcpConnectionLimitHandler;
-import dev.abradee.Handlers.UdpSessionLimitHandler;
+import dev.abradee.Handler.TcpConnectionLimitHandler;
+import dev.abradee.Handler.UdpSessionLimitHandler;
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -36,6 +36,7 @@ public class DualProtocolServer {
     private static final Map<Long, InetSocketAddress> udpPlayerMap = new ConcurrentHashMap<>();
     private static final Map<Long, Channel> tcpPlayerMap = new ConcurrentHashMap<>();
     private static final ChannelGroup tcpChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private static final boolean verboseLogger = true;
 
     private static final AttributeKey<Long> PLAYER_ID = AttributeKey.valueOf("playerId");
 
@@ -45,6 +46,7 @@ public class DualProtocolServer {
 
     public void start() throws InterruptedException {
         System.out.println("Initiating server...");
+        System.out.println("Verbose logger is" + verboseLogger);
         EventLoopGroup group = new NioEventLoopGroup();
         TcpConnectionLimitHandler tcpLimitHandler = new TcpConnectionLimitHandler(config.getMaxConnections());
         UdpSessionLimitHandler udpLimitHandler = new UdpSessionLimitHandler(config.getMaxConnections(), 30_000);
@@ -138,7 +140,9 @@ public class DualProtocolServer {
 
             long playerId = buf.readUnsignedIntLE();
             int actionId = buf.readUnsignedShortLE();
-            System.out.println("[TCP] ID: " + playerId + " Action: " + actionId);
+            if (verboseLogger) {
+                System.out.println("[TCP] ID: " + playerId + " Action: " + actionId);
+            }
 
             ctx.channel().attr(PLAYER_ID).setIfAbsent(playerId);
             tcpPlayerMap.putIfAbsent(playerId, ctx.channel());
@@ -175,8 +179,10 @@ public class DualProtocolServer {
             float yaw = Float.intBitsToFloat(content.readIntLE());
             float velocity = Float.intBitsToFloat(content.readIntLE());
             float health = Float.intBitsToFloat(content.readIntLE());
-            // comment this out if you don't want extreme log spam
-            System.out.println("[UDP] ID: " + playerId + " X: " + x + " Y: " + y + " Z: " + z + " Pitch: " + pitch + " Yaw: " + yaw + " Velocity: " + velocity + " Health: " + health);
+
+            if (verboseLogger) {
+                System.out.println("[UDP] ID: " + playerId + " X: " + x + " Y: " + y + " Z: " + z + " Pitch: " + pitch + " Yaw: " + yaw + " Velocity: " + velocity + " Health: " + health);
+            }
 
             if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z) ||
                     !Float.isFinite(pitch) || !Float.isFinite(yaw) ||

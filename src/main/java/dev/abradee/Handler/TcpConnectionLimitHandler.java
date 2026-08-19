@@ -1,4 +1,4 @@
-package dev.abradee.Handlers;
+package dev.abradee.Handler;
 
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
