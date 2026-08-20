@@ -9,7 +9,9 @@ import com.google.firebase.auth.FirebaseToken;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.FileInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
@@ -30,18 +32,29 @@ public class AuthService {
             return;
         }
 
-        try {
+        String credentialFileName = "catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json";
+
+        try (InputStream serviceAccount = getServiceAccountStream(credentialFileName)) {
+
             FirebaseOptions options = FirebaseOptions.builder()
-                    .setCredentials(GoogleCredentials.getApplicationDefault())
+                    .setCredentials(GoogleCredentials.fromStream(serviceAccount))
                     .build();
 
             FirebaseApp.initializeApp(options);
-            log.info("Firebase Admin initialized");
+            log.info("Firebase Admin initialized successfully using {}", credentialFileName);
 
         } catch (IOException e) {
-            log.error("Failed to initialize Firebase", e);
+            log.error("Failed to initialize Firebase with file {}", credentialFileName, e);
             throw new RuntimeException("Fatal: Firebase init failed", e);
         }
+    }
+
+    private InputStream getServiceAccountStream(String fileName) throws IOException {
+        InputStream classPathStream = getClass().getClassLoader().getResourceAsStream(fileName);
+        if (classPathStream != null) {
+            return classPathStream;
+        }
+        return new FileInputStream(fileName);
     }
 
     public long authenticate(String jwt) {
