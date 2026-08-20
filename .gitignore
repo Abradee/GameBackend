@@ -36,3 +36,7 @@ build/
 
 ### Mac OS ###
 .DS_Store
+
+### privacy ###
+src/main/resources/catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json
+src/main/resources/catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json

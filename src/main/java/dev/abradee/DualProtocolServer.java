@@ -11,6 +11,8 @@ package dev.abradee;
 
 import dev.abradee.Handler.TcpConnectionLimitHandler;
 import dev.abradee.Handler.UdpSessionLimitHandler;
+import dev.abradee.Service.AuthService;
+
 import io.netty.bootstrap.Bootstrap;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBuf;
@@ -25,6 +27,8 @@ import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.FixedLengthFrameDecoder;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.GlobalEventExecutor;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
 import java.util.Map;
@@ -33,6 +37,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class DualProtocolServer {
 
     private final ServerConfig config;
+    private static final Logger log = LoggerFactory.getLogger(DualProtocolServer.class);
     private static final Map<Long, InetSocketAddress> udpPlayerMap = new ConcurrentHashMap<>();
     private static final Map<Long, Channel> tcpPlayerMap = new ConcurrentHashMap<>();
     private static final ChannelGroup tcpChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
@@ -45,14 +50,14 @@ public class DualProtocolServer {
     }
 
     public void start() throws InterruptedException {
-        System.out.println("Initiating server...");
-        System.out.println("Verbose logger is" + verboseLogger);
+        log.info("Initiating server...");
+        log.info("Verbose logger is set to {}", verboseLogger);
         EventLoopGroup group = new NioEventLoopGroup();
         TcpConnectionLimitHandler tcpLimitHandler = new TcpConnectionLimitHandler(config.getMaxConnections());
         UdpSessionLimitHandler udpLimitHandler = new UdpSessionLimitHandler(config.getMaxConnections(), 30_000);
 
         try {
-            System.out.println("Launching TCP Server...");
+            log.info("Launching TCP Server...");
             ServerBootstrap tcpBootstrap = new ServerBootstrap();
             tcpBootstrap.group(group)
                     .channel(NioServerSocketChannel.class)
@@ -70,9 +75,9 @@ public class DualProtocolServer {
                     });
 
             ChannelFuture tcpFuture = tcpBootstrap.bind(config.getTcpPort()).sync();
-            System.out.println("[TCP] Server running on port " + config.getTcpPort());
+            log.info("[TCP] Server running on port {}", config.getTcpPort());
 
-            System.out.println("Launching UDP Server...");
+            log.info("Launching UDP Server...");
             Bootstrap udpBootstrap = new Bootstrap();
             udpBootstrap.group(group)
                     .channel(NioDatagramChannel.class)
@@ -87,7 +92,7 @@ public class DualProtocolServer {
                     });
 
             ChannelFuture udpFuture = udpBootstrap.bind(config.getUdpPort()).sync();
-            System.out.println("[UDP] Server running on port " + config.getUdpPort());
+            log.info("[UDP] Server running on port {}", config.getUdpPort());
 
             tcpFuture.channel().closeFuture().sync();
             udpFuture.channel().closeFuture().sync();
@@ -102,7 +107,7 @@ public class DualProtocolServer {
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
             tcpChannels.add(ctx.channel());
-            System.out.println("[TCP] Connected: " + ctx.channel().remoteAddress());
+            log.info("[TCP] Connected: {}", ctx.channel().remoteAddress());
         }
 
         @Override
@@ -113,7 +118,7 @@ public class DualProtocolServer {
             if (playerId != null) {
                 tcpPlayerMap.remove(playerId);
                 udpPlayerMap.remove(playerId);
-                System.out.println("[TCP] Disconnected: Player " + playerId);
+                log.info("[TCP] Disconnected: Player {}", playerId);
 
                 ByteBuf disconnectPacket = ctx.alloc().buffer(5);
                 disconnectPacket.writeByte(3); // this is opcode 3
@@ -124,7 +129,7 @@ public class DualProtocolServer {
                 }
                 disconnectPacket.release();
             } else {
-                System.out.println("[TCP] Disconnected: " + ctx.channel().remoteAddress());
+                log.info("[TCP] Disconnected: {}", ctx.channel().remoteAddress());
             }
         }
 
@@ -141,7 +146,7 @@ public class DualProtocolServer {
             long playerId = buf.readUnsignedIntLE();
             int actionId = buf.readUnsignedShortLE();
             if (verboseLogger) {
-                System.out.println("[TCP] ID: " + playerId + " Action: " + actionId);
+                log.info("[TCP] ID: {} Action: {}", playerId, actionId);
             }
 
             ctx.channel().attr(PLAYER_ID).setIfAbsent(playerId);
@@ -157,6 +162,7 @@ public class DualProtocolServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            log.error("[TCP] Exception caught", cause);
             ctx.close();
         }
     }
@@ -181,7 +187,8 @@ public class DualProtocolServer {
             float health = Float.intBitsToFloat(content.readIntLE());
 
             if (verboseLogger) {
-                System.out.println("[UDP] ID: " + playerId + " X: " + x + " Y: " + y + " Z: " + z + " Pitch: " + pitch + " Yaw: " + yaw + " Velocity: " + velocity + " Health: " + health);
+                log.info("[UDP] ID: {} X: {} Y: {} Z: {} Pitch: {} Yaw: {} Velocity: {} Health: {}",
+                        playerId, x, y, z, pitch, yaw, velocity, health);
             }
 
             if (!Float.isFinite(x) || !Float.isFinite(y) || !Float.isFinite(z) ||
@@ -195,7 +202,7 @@ public class DualProtocolServer {
                 Channel tcpChannel = tcpPlayerMap.remove(playerId);
                 if (tcpChannel != null && tcpChannel.isActive()) {
                     tcpChannel.close();
-                    System.out.println("[TCP] Player with ID " + playerId + " has been kicked due to invalid health. (" + health + ")");
+                    log.warn("[TCP] Player with ID {} has been kicked due to invalid health. ({})", playerId, health);
                 }
                 return;
             }
@@ -218,6 +225,7 @@ public class DualProtocolServer {
 
         @Override
         public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+            log.error("[UDP] Exception caught", cause);
         }
     }
 
