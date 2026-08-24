@@ -33,6 +33,7 @@ import org.slf4j.LoggerFactory;
 import java.net.InetSocketAddress;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class DualProtocolServer {
 
@@ -41,6 +42,7 @@ public class DualProtocolServer {
     private static final Map<Long, InetSocketAddress> udpPlayerMap = new ConcurrentHashMap<>();
     private static final Map<Long, Channel> tcpPlayerMap = new ConcurrentHashMap<>();
     private static final ChannelGroup tcpChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
+    private static final AtomicLong idGenerator = new AtomicLong(1000);
     private static final boolean verboseLogger = true;
 
     private static final AttributeKey<Long> PLAYER_ID = AttributeKey.valueOf("playerId");
@@ -106,8 +108,17 @@ public class DualProtocolServer {
 
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
+            long playerId = idGenerator.incrementAndGet();
+            ctx.channel().attr(PLAYER_ID).set(playerId);
+            tcpPlayerMap.put(playerId, ctx.channel());
             tcpChannels.add(ctx.channel());
-            log.info("[TCP] Connected: {}", ctx.channel().remoteAddress());
+
+            log.info("[TCP] Connected: {} (Assigned ID: {})", ctx.channel().remoteAddress(), playerId);
+
+            ByteBuf welcomePacket = ctx.alloc().buffer(5);
+            welcomePacket.writeByte(0);
+            welcomePacket.writeIntLE((int) playerId);
+            ctx.writeAndFlush(welcomePacket);
         }
 
         @Override
@@ -121,7 +132,7 @@ public class DualProtocolServer {
                 log.info("[TCP] Disconnected: Player {}", playerId);
 
                 ByteBuf disconnectPacket = ctx.alloc().buffer(5);
-                disconnectPacket.writeByte(3); // this is opcode 3
+                disconnectPacket.writeByte(3);
                 disconnectPacket.writeIntLE(playerId.intValue());
 
                 for (Channel channel : tcpChannels) {
@@ -148,9 +159,6 @@ public class DualProtocolServer {
             if (verboseLogger) {
                 log.info("[TCP] ID: {} Action: {}", playerId, actionId);
             }
-
-            ctx.channel().attr(PLAYER_ID).setIfAbsent(playerId);
-            tcpPlayerMap.putIfAbsent(playerId, ctx.channel());
 
             buf.readerIndex(0);
             for (Channel channel : tcpChannels) {
