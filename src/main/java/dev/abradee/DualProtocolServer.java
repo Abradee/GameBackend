@@ -24,31 +24,35 @@ import io.netty.channel.socket.DatagramPacket;
 import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioDatagramChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
-import io.netty.handler.codec.FixedLengthFrameDecoder;
+import io.netty.handler.codec.LengthFieldBasedFrameDecoder;
+import io.netty.handler.codec.LengthFieldPrepender;
 import io.netty.util.AttributeKey;
 import io.netty.util.concurrent.GlobalEventExecutor;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicLong;
 
 public class DualProtocolServer {
 
     private final ServerConfig config;
+    private final AuthService authService;
     private static final Logger log = LoggerFactory.getLogger(DualProtocolServer.class);
+
     private static final Map<Long, InetSocketAddress> udpPlayerMap = new ConcurrentHashMap<>();
     private static final Map<Long, Channel> tcpPlayerMap = new ConcurrentHashMap<>();
     private static final ChannelGroup tcpChannels = new DefaultChannelGroup(GlobalEventExecutor.INSTANCE);
-    private static final AtomicLong idGenerator = new AtomicLong(1000);
     private static final boolean verboseLogger = true;
 
     private static final AttributeKey<Long> PLAYER_ID = AttributeKey.valueOf("playerId");
+    private static final AttributeKey<Boolean> AUTHENTICATED = AttributeKey.valueOf("authenticated");
 
     public DualProtocolServer(ServerConfig config) {
         this.config = config;
+        this.authService = new AuthService();
     }
 
     public void start() throws InterruptedException {
@@ -70,8 +74,10 @@ public class DualProtocolServer {
                         protected void initChannel(SocketChannel ch) {
                             ch.pipeline().addLast(
                                     tcpLimitHandler,
-                                    new FixedLengthFrameDecoder(7),
-                                    new TcpActionHandler()
+                                    // Decodes frames with a 2-byte length prefix (max 4KB frame)
+                                    new LengthFieldBasedFrameDecoder(4096, 0, 2, 0, 2),
+                                    new LengthFieldPrepender(2),
+                                    new TcpActionHandler(authService)
                             );
                         }
                     });
@@ -106,19 +112,16 @@ public class DualProtocolServer {
 
     private static class TcpActionHandler extends SimpleChannelInboundHandler<ByteBuf> {
 
+        private final AuthService authService;
+
+        public TcpActionHandler(AuthService authService) {
+            this.authService = authService;
+        }
+
         @Override
         public void channelActive(ChannelHandlerContext ctx) {
-            long playerId = idGenerator.incrementAndGet();
-            ctx.channel().attr(PLAYER_ID).set(playerId);
-            tcpPlayerMap.put(playerId, ctx.channel());
-            tcpChannels.add(ctx.channel());
-
-            log.info("[TCP] Connected: {} (Assigned ID: {})", ctx.channel().remoteAddress(), playerId);
-
-            ByteBuf welcomePacket = ctx.alloc().buffer(5);
-            welcomePacket.writeByte(0);
-            welcomePacket.writeIntLE((int) playerId);
-            ctx.writeAndFlush(welcomePacket);
+            ctx.channel().attr(AUTHENTICATED).set(false);
+            log.info("[TCP] Client connected: {}", ctx.channel().remoteAddress());
         }
 
         @Override
@@ -140,31 +143,82 @@ public class DualProtocolServer {
                 }
                 disconnectPacket.release();
             } else {
-                log.info("[TCP] Disconnected: {}", ctx.channel().remoteAddress());
+                log.info("[TCP] Disconnected unauthenticated client: {}", ctx.channel().remoteAddress());
             }
         }
 
         @Override
         protected void channelRead0(ChannelHandlerContext ctx, ByteBuf buf) {
-            if (buf.readableBytes() < 7) return;
+            if (buf.readableBytes() < 1) return;
 
             int opcode = buf.readUnsignedByte();
-            if (opcode != 2) {
+            Boolean isAuthenticated = ctx.channel().attr(AUTHENTICATED).get();
+
+            if (opcode == 0) {
+                // Opcode 0: Authentication Request
+                int tokenLength = buf.readableBytes();
+                if (tokenLength == 0) {
+                    log.warn("[TCP] Received empty JWT from {}", ctx.channel().remoteAddress());
+                    ctx.close();
+                    return;
+                }
+
+                String jwt = buf.toString(buf.readerIndex(), tokenLength, StandardCharsets.UTF_8);
+                long playerId = authService.authenticate(jwt);
+
+                if (playerId == -1) {
+                    log.warn("[TCP] Authentication failed for {}", ctx.channel().remoteAddress());
+                    ctx.close();
+                    return;
+                }
+
+                ctx.channel().attr(AUTHENTICATED).set(true);
+                ctx.channel().attr(PLAYER_ID).set(playerId);
+                tcpPlayerMap.put(playerId, ctx.channel());
+                tcpChannels.add(ctx.channel());
+
+                log.info("[TCP] Authentication successful: {} (Assigned ID: {})", ctx.channel().remoteAddress(), playerId);
+
+                ByteBuf welcomePacket = ctx.alloc().buffer(5);
+                welcomePacket.writeByte(0);
+                welcomePacket.writeIntLE((int) playerId);
+                ctx.writeAndFlush(welcomePacket);
+                return;
+            }
+
+            // Reject all non-Opcode-0 packets until authenticated
+            if (isAuthenticated == null || !isAuthenticated) {
+                log.warn("[TCP] Unauthorized packet received from {}. Closing connection.", ctx.channel().remoteAddress());
                 ctx.close();
                 return;
             }
 
-            long playerId = buf.readUnsignedIntLE();
-            int actionId = buf.readUnsignedShortLE();
-            if (verboseLogger) {
-                log.info("[TCP] ID: {} Action: {}", playerId, actionId);
-            }
+            if (opcode == 2) {
+                if (buf.readableBytes() < 6) return;
 
-            buf.readerIndex(0);
-            for (Channel channel : tcpChannels) {
-                if (channel != ctx.channel()) {
-                    channel.writeAndFlush(buf.retainedDuplicate());
+                long playerId = buf.readUnsignedIntLE();
+                int actionId = buf.readUnsignedShortLE();
+
+                Long expectedPlayerId = ctx.channel().attr(PLAYER_ID).get();
+                if (expectedPlayerId == null || playerId != expectedPlayerId) {
+                    log.warn("[TCP] Player ID mismatch: packet={}, session={}", playerId, expectedPlayerId);
+                    ctx.close();
+                    return;
                 }
+
+                if (verboseLogger) {
+                    log.info("[TCP] ID: {} Action: {}", playerId, actionId);
+                }
+
+                buf.readerIndex(0);
+                for (Channel channel : tcpChannels) {
+                    if (channel != ctx.channel()) {
+                        channel.writeAndFlush(buf.retainedDuplicate());
+                    }
+                }
+            } else {
+                log.warn("[TCP] Unknown opcode {} from player {}", opcode, ctx.channel().attr(PLAYER_ID).get());
+                ctx.close();
             }
         }
 
@@ -186,6 +240,11 @@ public class DualProtocolServer {
             if (opcode != 1) return;
 
             long playerId = content.readUnsignedIntLE();
+
+            if (!tcpPlayerMap.containsKey(playerId)) {
+                return;
+            }
+
             float x = Float.intBitsToFloat(content.readIntLE());
             float y = Float.intBitsToFloat(content.readIntLE());
             float z = Float.intBitsToFloat(content.readIntLE());

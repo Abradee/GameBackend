@@ -19,6 +19,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class AuthService {
 
     private static final Logger log = LoggerFactory.getLogger(AuthService.class);
+    private static final Object INIT_LOCK = new Object();
 
     private final Map<String, Long> playerIds = new ConcurrentHashMap<>();
     private final AtomicLong idSequence = new AtomicLong(1);
@@ -28,24 +29,27 @@ public class AuthService {
     }
 
     private void initFirebase() {
-        if (!FirebaseApp.getApps().isEmpty()) {
-            return;
-        }
+        if (FirebaseApp.getApps().isEmpty()) {
+            synchronized (INIT_LOCK) {
+                if (FirebaseApp.getApps().isEmpty()) {
+                    String credentialFileName = System.getenv().getOrDefault(
+                            "FIREBASE_CONFIG_PATH",
+                            "catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json"
+                    );
 
-        String credentialFileName = "catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json";
+                    try (InputStream serviceAccount = getServiceAccountStream(credentialFileName)) {
+                        FirebaseOptions options = FirebaseOptions.builder()
+                                .setCredentials(GoogleCredentials.fromStream(serviceAccount))
+                                .build();
 
-        try (InputStream serviceAccount = getServiceAccountStream(credentialFileName)) {
-
-            FirebaseOptions options = FirebaseOptions.builder()
-                    .setCredentials(GoogleCredentials.fromStream(serviceAccount))
-                    .build();
-
-            FirebaseApp.initializeApp(options);
-            log.info("Firebase Admin initialized successfully using {}", credentialFileName);
-
-        } catch (IOException e) {
-            log.error("Failed to initialize Firebase with file {}", credentialFileName, e);
-            throw new RuntimeException("Fatal: Firebase init failed", e);
+                        FirebaseApp.initializeApp(options);
+                        log.info("Firebase Admin initialized successfully using {}", credentialFileName);
+                    } catch (IOException e) {
+                        log.error("Failed to initialize Firebase with file {}", credentialFileName, e);
+                        throw new RuntimeException("Fatal: Firebase init failed", e);
+                    }
+                }
+            }
         }
     }
 
