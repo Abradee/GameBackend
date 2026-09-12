@@ -34,7 +34,7 @@ public class AuthService {
                 if (FirebaseApp.getApps().isEmpty()) {
                     String credentialFileName = System.getenv().getOrDefault(
                             "FIREBASE_CONFIG_PATH",
-                            "catalxst-game-firebase-adminsdk-fbsvc-a57176d3c7.json"
+                            "firebase_key.json"
                     );
 
                     try (InputStream serviceAccount = getServiceAccountStream(credentialFileName)) {
