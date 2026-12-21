@@ -38,6 +38,5 @@ build/
 .DS_Store
 
 ### privacy ###
-*.json
 
-### THIS THING IS GOING TO MAKE ME GO CRAZY STOP COMMITING MY FIREBASE KEY :SOb:;
+*firebase-adminsdk*.json
