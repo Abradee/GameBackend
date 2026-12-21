@@ -102,8 +102,15 @@ public class DualProtocolServer {
             ChannelFuture udpFuture = udpBootstrap.bind(config.getUdpPort()).sync();
             log.info("[UDP] Server running on port {}", config.getUdpPort());
 
-            tcpFuture.channel().closeFuture().sync();
-            udpFuture.channel().closeFuture().sync();
+            Channel tcpChannel = tcpFuture.channel();
+            Channel udpChannel = udpFuture.channel();
+
+            // If either server channel closes, close the other so shutdown doesn't hang
+            tcpChannel.closeFuture().addListener(f -> udpChannel.close());
+            udpChannel.closeFuture().addListener(f -> tcpChannel.close());
+
+            tcpChannel.closeFuture().sync();
+            udpChannel.closeFuture().sync();
 
         } finally {
             group.shutdownGracefully();
@@ -130,18 +137,26 @@ public class DualProtocolServer {
             Long playerId = ctx.channel().attr(PLAYER_ID).get();
 
             if (playerId != null) {
-                tcpPlayerMap.remove(playerId);
-                udpPlayerMap.remove(playerId);
-                log.info("[TCP] Disconnected: Player {}", playerId);
+                // Only remove the mapping if THIS channel is still the active session for playerId
+                boolean removed = tcpPlayerMap.remove(playerId, ctx.channel());
+                if (removed) {
+                    udpPlayerMap.remove(playerId);
+                    log.info("[TCP] Disconnected: Player {}", playerId);
 
-                ByteBuf disconnectPacket = ctx.alloc().buffer(5);
-                disconnectPacket.writeByte(3);
-                disconnectPacket.writeIntLE(playerId.intValue());
+                    ByteBuf disconnectPacket = ctx.alloc().buffer(5);
+                    try {
+                        disconnectPacket.writeByte(3);
+                        disconnectPacket.writeIntLE(playerId.intValue());
 
-                for (Channel channel : tcpChannels) {
-                    channel.writeAndFlush(disconnectPacket.retainedDuplicate());
+                        for (Channel channel : tcpChannels) {
+                            if (channel.isActive()) {
+                                channel.writeAndFlush(disconnectPacket.retainedDuplicate());
+                            }
+                        }
+                    } finally {
+                        disconnectPacket.release();
+                    }
                 }
-                disconnectPacket.release();
             } else {
                 log.info("[TCP] Disconnected unauthenticated client: {}", ctx.channel().remoteAddress());
             }
@@ -151,11 +166,18 @@ public class DualProtocolServer {
         protected void channelRead0(ChannelHandlerContext ctx, ByteBuf buf) {
             if (buf.readableBytes() < 1) return;
 
+            int startIndex = buf.readerIndex();
             int opcode = buf.readUnsignedByte();
             Boolean isAuthenticated = ctx.channel().attr(AUTHENTICATED).get();
 
             if (opcode == 0) {
-                // Opcode 0: Authentication Request
+                // Reject re-authentication attempts on an already authenticated channel
+                if (Boolean.TRUE.equals(isAuthenticated)) {
+                    log.warn("[TCP] Duplicate auth packet from player {}. Closing connection.", ctx.channel().attr(PLAYER_ID).get());
+                    ctx.close();
+                    return;
+                }
+
                 int tokenLength = buf.readableBytes();
                 if (tokenLength == 0) {
                     log.warn("[TCP] Received empty JWT from {}", ctx.channel().remoteAddress());
@@ -172,9 +194,16 @@ public class DualProtocolServer {
                     return;
                 }
 
+                // Kick any existing session for this playerId cleanly
+                Channel existing = tcpPlayerMap.put(playerId, ctx.channel());
+                if (existing != null && existing != ctx.channel()) {
+                    log.info("[TCP] Replacing existing session for Player {}", playerId);
+                    existing.close();
+                    udpPlayerMap.remove(playerId);
+                }
+
                 ctx.channel().attr(AUTHENTICATED).set(true);
                 ctx.channel().attr(PLAYER_ID).set(playerId);
-                tcpPlayerMap.put(playerId, ctx.channel());
                 tcpChannels.add(ctx.channel());
 
                 log.info("[TCP] Authentication successful: {} (Assigned ID: {})", ctx.channel().remoteAddress(), playerId);
@@ -187,7 +216,7 @@ public class DualProtocolServer {
             }
 
             // Reject all non-Opcode-0 packets until authenticated
-            if (isAuthenticated == null || !isAuthenticated) {
+            if (!Boolean.TRUE.equals(isAuthenticated)) {
                 log.warn("[TCP] Unauthorized packet received from {}. Closing connection.", ctx.channel().remoteAddress());
                 ctx.close();
                 return;
@@ -210,9 +239,9 @@ public class DualProtocolServer {
                     log.info("[TCP] ID: {} Action: {}", playerId, actionId);
                 }
 
-                buf.readerIndex(0);
+                buf.readerIndex(startIndex);
                 for (Channel channel : tcpChannels) {
-                    if (channel != ctx.channel()) {
+                    if (channel != ctx.channel() && channel.isActive()) {
                         channel.writeAndFlush(buf.retainedDuplicate());
                     }
                 }
@@ -236,12 +265,20 @@ public class DualProtocolServer {
             ByteBuf content = packet.content();
             if (content.readableBytes() != 33) return;
 
+            int startIndex = content.readerIndex();
             int opcode = content.readUnsignedByte();
             if (opcode != 1) return;
 
             long playerId = content.readUnsignedIntLE();
 
             if (!tcpPlayerMap.containsKey(playerId)) {
+                return;
+            }
+
+            // Verify/bind sender address BEFORE trusting or acting on packet contents
+            InetSocketAddress sender = packet.sender();
+            InetSocketAddress boundAddress = udpPlayerMap.putIfAbsent(playerId, sender);
+            if (boundAddress != null && !boundAddress.equals(sender)) {
                 return;
             }
 
@@ -265,7 +302,7 @@ public class DualProtocolServer {
             }
 
             if (health < 0.0f || health > 100.0f) {
-                udpPlayerMap.remove(playerId);
+                udpPlayerMap.remove(playerId, sender);
                 Channel tcpChannel = tcpPlayerMap.remove(playerId);
                 if (tcpChannel != null && tcpChannel.isActive()) {
                     tcpChannel.close();
@@ -274,20 +311,17 @@ public class DualProtocolServer {
                 return;
             }
 
-            InetSocketAddress sender = packet.sender();
-            InetSocketAddress boundAddress = udpPlayerMap.putIfAbsent(playerId, sender);
-
-            if (boundAddress != null && !boundAddress.equals(sender)) {
-                return;
-            }
-
-            content.readerIndex(0);
+            content.readerIndex(startIndex);
+            boolean wroteAny = false;
             for (InetSocketAddress target : udpPlayerMap.values()) {
                 if (!target.equals(sender)) {
                     ctx.write(new DatagramPacket(content.retainedDuplicate(), target));
+                    wroteAny = true;
                 }
             }
-            ctx.flush();
+            if (wroteAny) {
+                ctx.flush();
+            }
         }
 
         @Override
